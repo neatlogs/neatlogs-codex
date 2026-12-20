@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -23,13 +23,20 @@ function attribute(span: OtlpSpan, key: string): string | number | boolean | und
 describe("mapHookEvent", () => {
   let runtimeRoot: string;
   let state: StateStore;
+  let previousSessionNameEnv: string | undefined;
 
   beforeEach(() => {
+    previousSessionNameEnv = process.env.NEATLOGS_SESSION_NAME;
+    delete process.env.NEATLOGS_SESSION_NAME;
     runtimeRoot = mkdtempSync(join(tmpdir(), "neatlogs-codex-mapper-"));
     state = new StateStore(runtimeRoot);
   });
 
-  afterEach(() => rmSync(runtimeRoot, { recursive: true, force: true }));
+  afterEach(() => {
+    if (previousSessionNameEnv === undefined) delete process.env.NEATLOGS_SESSION_NAME;
+    else process.env.NEATLOGS_SESSION_NAME = previousSessionNameEnv;
+    rmSync(runtimeRoot, { recursive: true, force: true });
+  });
 
   function payload(
     hook_event_name: CodexHookPayload["hook_event_name"],
@@ -165,16 +172,20 @@ describe("mapHookEvent", () => {
 
     expect(result.spans.map((span) => span.name)).toEqual([
       "gpt-5.6-codex",
-      "Explain this repository",
+      "workspace · session1 · Turn 1",
       "neatlogs.trace.complete",
     ]);
     const root = result.spans[1];
+    expect(result.workflowName).toBe("Codex CLI");
     expect(attribute(result.spans[0], "neatlogs.input.value")).toBe("Explain this repository");
+    expect(attribute(result.spans[0], "neatlogs.session.name")).toBeUndefined();
+    expect(attribute(result.spans[2], "neatlogs.session.name")).toBeUndefined();
     expect(attribute(root, "neatlogs.span.kind")).toBe("WORKFLOW");
     expect(attribute(root, "neatlogs.input.value")).toBe("Explain this repository");
     expect(attribute(root, "neatlogs.output.value")).toBe("Here is the explanation.");
     expect(attribute(root, "neatlogs.session.id")).toBe("session-1");
-    expect(attribute(root, "neatlogs.workflow_name")).toBe("Explain this repository");
+    expect(attribute(root, "neatlogs.session.name")).toBe("workspace · session1");
+    expect(attribute(root, "neatlogs.workflow_name")).toBe("Codex CLI");
     expect(
       state.read<TurnState>("session-1", "turn:turn-1")?.completed,
     ).toBe(true);
@@ -307,7 +318,7 @@ describe("mapHookEvent", () => {
     expect(result.spans.map((span) => span.name)).toEqual([
       "gpt-5.6-sol",
       "gpt-5.6-sol",
-      "Inspect the repository",
+      "workspace (feature/tracing) · session1 · Turn 1",
       "neatlogs.trace.complete",
     ]);
     const firstLLM = result.spans[0];
@@ -337,6 +348,7 @@ describe("mapHookEvent", () => {
       "neatlogs.workflow.network_access",
       "neatlogs.workflow.turn_status",
       "neatlogs.session.client",
+      "neatlogs.session.name",
       "neatlogs.session.cli_version",
       "neatlogs.session.originator",
       "neatlogs.session.git.branch",
@@ -515,11 +527,16 @@ describe("mapHookEvent", () => {
     );
 
     expect(result.cleanupSession).toBe(true);
+    expect(result.workflowName).toBe("Codex CLI");
     expect(result.spans.map((span) => span.name)).toEqual([
-      "Interrupted turn",
+      "workspace · session1 · Turn 1",
       "neatlogs.trace.complete",
       "session_end",
     ]);
+    expect(attribute(result.spans[0], "neatlogs.session.name")).toBe("workspace · session1");
+    expect(attribute(result.spans[0], "neatlogs.workflow_name")).toBe("Codex CLI");
+    expect(attribute(result.spans[1], "neatlogs.session.name")).toBeUndefined();
+    expect(attribute(result.spans[2], "neatlogs.session.name")).toBeUndefined();
     expect(attribute(result.spans[0], "neatlogs.session.end_reason")).toBe("other");
     expect(attribute(result.spans[0], "neatlogs.workflow.turn_status")).toBe("incomplete");
     expect(attribute(result.spans[2], "neatlogs.session.end_reason")).toBe("other");
@@ -805,5 +822,453 @@ describe("mapHookEvent", () => {
     expect(keys).not.toContain("neatlogs.task.status");
     expect(keys).toContain("neatlogs.workflow_name");
     expect(keys).toContain("neatlogs.task_id");
+  });
+
+  it("never leaks raw prompt secrets into workflow_name, session.name, or span.name", () => {
+    const secretKey = ["sk", "proj", "SuperSecretPromptToken9999"].join("-");
+    const awsKey = ["AKIA", "9988776655AABBCC"].join("");
+    const prompt = `Rotate ${secretKey} and ${awsKey} for customer acme-corp`;
+
+    const submit = mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_9a8b7c6d5e4f",
+        turn_id: "turn-secret",
+        prompt,
+      }),
+      config,
+      state,
+      1_000,
+    );
+    expect(submit.workflowName).toBe("Codex CLI");
+
+    const stop = mapHookEvent(
+      payload("Stop", {
+        session_id: "sess_9a8b7c6d5e4f",
+        turn_id: "turn-secret",
+        last_assistant_message: "Rotated safely.",
+      }),
+      config,
+      state,
+      1_500,
+    );
+    expect(stop.workflowName).toBe("Codex CLI");
+
+    const root = stop.spans.find((span) => attribute(span, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(root.name).toBe("workspace · 9a8b7c6d · Turn 1");
+    expect(attribute(root, "neatlogs.workflow_name")).toBe("Codex CLI");
+    expect(attribute(root, "neatlogs.session.name")).toBe("workspace · 9a8b7c6d");
+    expect(attribute(root, "neatlogs.input.value")).toBe(prompt);
+
+    for (const span of stop.spans) {
+      expect(span.name).not.toContain(secretKey);
+      expect(span.name).not.toContain(awsKey);
+      expect(span.name).not.toContain("acme-corp");
+      for (const attr of span.attributes) {
+        if (attr.key === "neatlogs.input.value") continue;
+        const text = String(attr.value.stringValue ?? "");
+        expect(text).not.toContain(secretKey);
+        expect(text).not.toContain(awsKey);
+        expect(text).not.toContain("acme-corp");
+      }
+    }
+  });
+
+  it("assigns monotonic Turn 1, Turn 2, Turn 3 titles across Stop, Interrupt, and SessionEnd", () => {
+    const repoDir = join(runtimeRoot, "billing-api");
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    writeFileSync(join(repoDir, ".git", "HEAD"), "ref: refs/heads/feat/billing\n");
+
+    mapHookEvent(
+      payload("SessionStart", {
+        session_id: "sess_112233445566",
+        cwd: repoDir,
+        source: "startup",
+      }),
+      config,
+      state,
+      1_000,
+    );
+
+    // Turn 1: UserPromptSubmit + PreToolUse + PostToolUse + Subagent + Stop
+    mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-a",
+        cwd: repoDir,
+        prompt: "First turn prompt",
+      }),
+      config,
+      state,
+      1_100,
+    );
+    mapHookEvent(
+      payload("PreToolUse", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-a",
+        cwd: repoDir,
+        tool_name: "Bash",
+        tool_use_id: "t1",
+      }),
+      config,
+      state,
+      1_200,
+    );
+    const postTool = mapHookEvent(
+      payload("PostToolUse", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-a",
+        cwd: repoDir,
+        tool_name: "Bash",
+        tool_use_id: "t1",
+        tool_response: { exit_code: 0, output: "ok" },
+      }),
+      config,
+      state,
+      1_300,
+    );
+    expect(postTool.workflowName).toBe("Codex CLI");
+    expect(attribute(postTool.spans[0], "neatlogs.session.name")).toBeUndefined();
+
+    // Subagent on Turn 1 must not increment parent turn counter and must not stamp session.name
+    const subStart = mapHookEvent(
+      payload("SubagentStart", {
+        session_id: "sess_112233445566",
+        turn_id: "subagent-turn-1",
+        agent_id: "sub-1",
+        agent_type: "explorer",
+      }),
+      config,
+      state,
+      1_350,
+    );
+    expect(subStart.workflowName).toBe("Codex CLI");
+    expect(attribute(subStart.spans[0], "neatlogs.workflow_name")).toBe("explorer");
+    expect(attribute(subStart.spans[0], "neatlogs.session.name")).toBeUndefined();
+
+    const turn1Stop = mapHookEvent(
+      payload("Stop", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-a",
+        cwd: repoDir,
+        last_assistant_message: "Turn 1 complete",
+      }),
+      config,
+      state,
+      1_400,
+    );
+    const root1 = turn1Stop.spans.find((s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(root1.name).toBe("billing-api (feat/billing) · 11223344 · Turn 1");
+    expect(attribute(root1, "neatlogs.session.name")).toBe("billing-api (feat/billing) · 11223344");
+    expect(attribute(root1, "neatlogs.workflow_name")).toBe("Codex CLI");
+
+    // Turn 2: UserPromptSubmit + Interrupt
+    mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-b",
+        cwd: repoDir,
+        prompt: "Second turn prompt",
+      }),
+      config,
+      state,
+      2_000,
+    );
+    const turn2Interrupt = mapHookEvent(
+      payload("Interrupt", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-b",
+        cwd: repoDir,
+      }),
+      config,
+      state,
+      2_100,
+    );
+    expect(turn2Interrupt.spans[0].name).toBe("billing-api (feat/billing) · 11223344 · Turn 2");
+    expect(attribute(turn2Interrupt.spans[0], "neatlogs.session.name")).toBe(
+      "billing-api (feat/billing) · 11223344",
+    );
+    expect(attribute(turn2Interrupt.spans[1], "neatlogs.session.name")).toBeUndefined();
+
+    // Turn 3: UserPromptSubmit + SessionEnd (unfinished)
+    mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_112233445566",
+        turn_id: "turn-c",
+        cwd: repoDir,
+        prompt: "Third turn prompt",
+      }),
+      config,
+      state,
+      3_000,
+    );
+    const turn3End = mapHookEvent(
+      {
+        session_id: "sess_112233445566",
+        hook_event_name: "SessionEnd",
+        reason: "user_exit",
+      },
+      config,
+      state,
+      3_200,
+    );
+    const root3 = turn3End.spans.find((s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(root3.name).toBe("billing-api (feat/billing) · 11223344 · Turn 3");
+    expect(attribute(root3, "neatlogs.session.name")).toBe("billing-api (feat/billing) · 11223344");
+    expect(
+      turn3End.spans
+        .filter((span) => span !== root3)
+        .every((span) => attribute(span, "neatlogs.session.name") === undefined),
+    ).toBe(true);
+  });
+
+  it("persists explicit payload and transcript session titles across turns and falls back without cwd", () => {
+    // 1. Transcript session_meta title persisted from Turn 1 to Turn 2 Interrupt
+    const transcriptPath = join(runtimeRoot, "titled-rollout.jsonl");
+    writeFileSync(
+      transcriptPath,
+      `${[
+        {
+          timestamp: "2026-08-18T00:00:00.000Z",
+          type: "session_meta",
+          payload: { title: "Checkout Latency Audit", git: { branch: "perf/checkout" } },
+        },
+        {
+          timestamp: "2026-08-18T00:00:01.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "t1" },
+        },
+        {
+          timestamp: "2026-08-18T00:00:02.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "t1", last_agent_message: "Done" },
+        },
+      ].map((entry) => JSON.stringify(entry)).join("\n")}\n`,
+    );
+
+    mapHookEvent(
+      payload("UserPromptSubmit", { session_id: "sess_titled1234", turn_id: "t1", prompt: "Audit" }),
+      config,
+      state,
+      1_000,
+    );
+    const stop1 = mapHookEvent(
+      payload("Stop", {
+        session_id: "sess_titled1234",
+        turn_id: "t1",
+        transcript_path: transcriptPath,
+        last_assistant_message: "Done",
+      }),
+      config,
+      state,
+      1_200,
+    );
+    const root1 = stop1.spans.find((s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(root1.name).toBe("Checkout Latency Audit · Turn 1");
+    expect(attribute(root1, "neatlogs.session.name")).toBe("Checkout Latency Audit");
+
+    mapHookEvent(
+      payload("UserPromptSubmit", { session_id: "sess_titled1234", turn_id: "t2", prompt: "Next" }),
+      config,
+      state,
+      2_000,
+    );
+    const interrupt2 = mapHookEvent(
+      payload("Interrupt", { session_id: "sess_titled1234", turn_id: "t2" }),
+      config,
+      state,
+      2_100,
+    );
+    expect(interrupt2.spans[0].name).toBe("Checkout Latency Audit · Turn 2");
+    expect(attribute(interrupt2.spans[0], "neatlogs.session.name")).toBe("Checkout Latency Audit");
+
+    // 2. Explicit SessionStart payload session_name persists without cwd
+    mapHookEvent(
+      {
+        session_id: "sess_explicit9988",
+        hook_event_name: "SessionStart",
+        session_name: "Explicit Release Prep",
+      },
+      config,
+      state,
+      3_000,
+    );
+    mapHookEvent(
+      {
+        session_id: "sess_explicit9988",
+        turn_id: "t1",
+        hook_event_name: "UserPromptSubmit",
+        prompt: "Check release notes",
+      },
+      config,
+      state,
+      3_100,
+    );
+    const explicitStop = mapHookEvent(
+      {
+        session_id: "sess_explicit9988",
+        turn_id: "t1",
+        hook_event_name: "Stop",
+        last_assistant_message: "Checked",
+      },
+      config,
+      state,
+      3_200,
+    );
+    const explicitRoot = explicitStop.spans.find(
+      (s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW",
+    )!;
+    expect(explicitRoot.name).toBe("Explicit Release Prep · Turn 1");
+    expect(attribute(explicitRoot, "neatlogs.session.name")).toBe("Explicit Release Prep");
+
+    // 3. No cwd and no explicit title -> Session · <shortId>
+    mapHookEvent(
+      {
+        session_id: "thread_deadbeef1234",
+        turn_id: "t1",
+        hook_event_name: "UserPromptSubmit",
+        prompt: "Hello",
+      },
+      config,
+      state,
+      4_000,
+    );
+    const noCwdStop = mapHookEvent(
+      {
+        session_id: "thread_deadbeef1234",
+        turn_id: "t1",
+        hook_event_name: "Stop",
+        last_assistant_message: "Hi",
+      },
+      config,
+      state,
+      4_100,
+    );
+    const noCwdRoot = noCwdStop.spans.find(
+      (s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW",
+    )!;
+    expect(noCwdRoot.name).toBe("Session · deadbeef · Turn 1");
+    expect(attribute(noCwdRoot, "neatlogs.session.name")).toBe("Session · deadbeef");
+
+    // 4. NEATLOGS_SESSION_NAME overrides persisted title
+    process.env.NEATLOGS_SESSION_NAME = "Env Session Override";
+    mapHookEvent(
+      {
+        session_id: "sess_explicit9988",
+        turn_id: "t2",
+        hook_event_name: "UserPromptSubmit",
+        prompt: "Second turn",
+      },
+      config,
+      state,
+      5_000,
+    );
+    const envStop = mapHookEvent(
+      {
+        session_id: "sess_explicit9988",
+        turn_id: "t2",
+        hook_event_name: "Stop",
+        last_assistant_message: "Done",
+      },
+      config,
+      state,
+      5_100,
+    );
+    const envRoot = envStop.spans.find((s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(envRoot.name).toBe("Env Session Override · Turn 2");
+    expect(attribute(envRoot, "neatlogs.session.name")).toBe("Env Session Override");
+  });
+
+  it("resolves worktree .git pointer branch when transcript has no git metadata", () => {
+    const canonicalGitDir = join(runtimeRoot, "canonical", ".git", "worktrees", "nl-2458");
+    const worktreeDir = join(runtimeRoot, "neatlogs-codex");
+    mkdirSync(canonicalGitDir, { recursive: true });
+    mkdirSync(worktreeDir, { recursive: true });
+    writeFileSync(join(canonicalGitDir, "HEAD"), "ref: refs/heads/feat/nl-2458-naming\n");
+    writeFileSync(join(worktreeDir, ".git"), `gitdir: ${canonicalGitDir}\n`);
+
+    mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_aa11bb22cc33",
+        turn_id: "t1",
+        cwd: worktreeDir,
+        prompt: "Worktree check",
+      }),
+      config,
+      state,
+      1_000,
+    );
+    const stop = mapHookEvent(
+      payload("Stop", {
+        session_id: "sess_aa11bb22cc33",
+        turn_id: "t1",
+        cwd: worktreeDir,
+        last_assistant_message: "Verified",
+      }),
+      config,
+      state,
+      1_200,
+    );
+    const root = stop.spans.find((s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(root.name).toBe("neatlogs-codex (feat/nl-2458-naming) · aa11bb22 · Turn 1");
+    expect(attribute(root, "neatlogs.session.name")).toBe(
+      "neatlogs-codex (feat/nl-2458-naming) · aa11bb22",
+    );
+  });
+
+  it("keeps turnNumber stable on duplicate UserPromptSubmit for the same turn_id and handles legacy TurnState", () => {
+    mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_dedup12345",
+        turn_id: "turn-dup",
+        prompt: "Initial prompt",
+      }),
+      config,
+      state,
+      1_000,
+    );
+    mapHookEvent(
+      payload("UserPromptSubmit", {
+        session_id: "sess_dedup12345",
+        turn_id: "turn-dup",
+        prompt: "Retried prompt",
+      }),
+      config,
+      state,
+      1_050,
+    );
+    const stop = mapHookEvent(
+      payload("Stop", {
+        session_id: "sess_dedup12345",
+        turn_id: "turn-dup",
+        last_assistant_message: "Done",
+      }),
+      config,
+      state,
+      1_200,
+    );
+    const root = stop.spans.find((s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW")!;
+    expect(root.name).toBe("workspace · dedup123 · Turn 1");
+
+    // Simulate legacy on-disk TurnState without turnNumber
+    state.write("sess_legacy12345", "turn:legacy-turn", {
+      turnId: "legacy-turn",
+      prompt: "Legacy prompt",
+      startMs: 500,
+      cwd: "/workspace",
+    });
+    const legacyStop = mapHookEvent(
+      payload("Stop", {
+        session_id: "sess_legacy12345",
+        turn_id: "legacy-turn",
+        last_assistant_message: "Legacy done",
+      }),
+      config,
+      state,
+      900,
+    );
+    const legacyRoot = legacyStop.spans.find(
+      (s) => attribute(s, "neatlogs.span.kind") === "WORKFLOW",
+    )!;
+    expect(legacyRoot.name).toBe("workspace · legacy12 · Turn 1");
   });
 });

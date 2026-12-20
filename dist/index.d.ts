@@ -117,6 +117,9 @@ interface CodexHookPayload {
     agent_transcript_path?: string | null;
     stop_hook_active?: boolean;
     last_assistant_message?: string | null;
+    session_name?: string;
+    thread_title?: string;
+    custom_title?: string;
 }
 
 /**
@@ -252,6 +255,7 @@ interface CodexTranscriptSummary {
     sandboxMode?: string;
     networkAccess?: boolean;
     sessionSource?: string;
+    sessionTitle?: string;
     cliVersion?: string;
     originator?: string;
     gitBranch?: string;
@@ -268,4 +272,25 @@ declare function inspectCodexTranscriptSession(transcriptPath: string): CodexTra
 declare function parseCodexTranscript(transcriptPath: string, requestedTurnId?: string): CodexTranscriptSummary | undefined;
 declare function parseCodexTranscriptWithRetry(transcriptPath: string, turnId?: string): CodexTranscriptSummary | undefined;
 
-export { CODEX_COMPATIBILITY_EVENTS, CODEX_COMPATIBILITY_EVENT_SUPPORT, type CodexCompatibilityEventName, type CodexCompatibilityEventSupport, type CodexCompatibilitySupport, type CodexHookEventName, type CodexHookPayload, type CodexLLMPhase, type CodexTokenUsage, type CodexTranscriptSessionInfo, type CodexTranscriptSummary, type CodexTranscriptToolCall, type DerivedCodexCompatibilityEvent, type NeatlogsConfig, type OtlpKeyValue, type OtlpSpan, SpanSpool, StateStore, TraceExporter, deriveCodexCompatibilityEvents, getConfigPath, getRuntimeRoot, handleHook, inspectCodexTranscriptSession, inspectSetup, loadConfig, mapHookEvent, parseCodexTranscript, parseCodexTranscriptWithRetry, registerHooks, unregisterHooks, updateConfig };
+declare const DEFAULT_WORKFLOW_NAME = "Codex CLI";
+declare const MAX_TITLE_CODE_POINTS = 255;
+interface SessionTitleInput {
+    sessionId: string;
+    cwd?: string;
+    payloadSessionName?: string;
+    payloadThreadTitle?: string;
+    payloadCustomTitle?: string;
+    transcriptSessionTitle?: string;
+    persistedSessionName?: string;
+    transcriptGitBranch?: string;
+    persistedGitBranch?: string;
+    env?: NodeJS.ProcessEnv;
+}
+declare function sanitizeTitle(value: unknown, maxCodePoints?: number): string | undefined;
+declare function readGitBranchFromCwd(cwd?: string): string | undefined;
+declare function shortSessionId(sessionId: unknown): string;
+declare function extractPayloadSessionName(payload: Pick<CodexHookPayload, "session_name" | "thread_title" | "custom_title">): string | undefined;
+declare function resolveSessionTitle(input: SessionTitleInput): string;
+declare function formatTurnTitle(sessionTitle: string, turnNumber: number, maxCodePoints?: number): string;
+
+export { CODEX_COMPATIBILITY_EVENTS, CODEX_COMPATIBILITY_EVENT_SUPPORT, type CodexCompatibilityEventName, type CodexCompatibilityEventSupport, type CodexCompatibilitySupport, type CodexHookEventName, type CodexHookPayload, type CodexLLMPhase, type CodexTokenUsage, type CodexTranscriptSessionInfo, type CodexTranscriptSummary, type CodexTranscriptToolCall, DEFAULT_WORKFLOW_NAME, type DerivedCodexCompatibilityEvent, MAX_TITLE_CODE_POINTS, type NeatlogsConfig, type OtlpKeyValue, type OtlpSpan, type SessionTitleInput, SpanSpool, StateStore, TraceExporter, deriveCodexCompatibilityEvents, extractPayloadSessionName, formatTurnTitle, getConfigPath, getRuntimeRoot, handleHook, inspectCodexTranscriptSession, inspectSetup, loadConfig, mapHookEvent, parseCodexTranscript, parseCodexTranscriptWithRetry, readGitBranchFromCwd, registerHooks, resolveSessionTitle, sanitizeTitle, shortSessionId, unregisterHooks, updateConfig };

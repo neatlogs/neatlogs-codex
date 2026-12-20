@@ -53,6 +53,7 @@ export interface CodexTranscriptSummary {
   sandboxMode?: string;
   networkAccess?: boolean;
   sessionSource?: string;
+  sessionTitle?: string;
   cliVersion?: string;
   originator?: string;
   gitBranch?: string;
@@ -337,6 +338,10 @@ export function parseCodexTranscript(
     if (entry.type === "session_meta") {
       result.modelProvider ??= stringValue(payload.model_provider);
       result.sessionSource ??= stringValue(payload.source);
+      result.sessionTitle ??=
+        stringValue(payload.title) ??
+        stringValue(payload.thread_title) ??
+        stringValue(payload.session_name);
       result.cliVersion ??= stringValue(payload.cli_version);
       result.originator ??= stringValue(payload.originator);
       const git = record(payload.git);

@@ -154,13 +154,329 @@ function deriveCodexCompatibilityEvents(payload, context = {}) {
   }
 }
 
-// src/transcript.ts
+// src/session-naming.ts
 import {
   closeSync,
-  existsSync as existsSync2,
+  constants as fsConstants,
   fstatSync,
+  lstatSync,
   openSync,
-  readSync
+  readSync,
+  statSync
+} from "fs";
+import { dirname as dirname2, isAbsolute, join as join3, resolve } from "path";
+var DEFAULT_WORKFLOW_NAME = "Codex CLI";
+var MAX_TITLE_CODE_POINTS = 255;
+var RAW_SCAN_CEILING = 65536;
+var CLEANED_BUFFER_LIMIT = 1024;
+var MAX_TOKEN_CONTINUATION = 8192;
+var MAX_GIT_FILE_BYTES = 4096;
+var MAX_GIT_PARENT_DEPTH = 32;
+var SHORT_ID_LENGTH = 8;
+var SHORT_ID_SCAN_LIMIT = 4096;
+var O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+var SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi,
+  /\b(?:nli|nlsa|nloa|nlor|nldc|nlpk|nlac|nlw)_[A-Za-z0-9_-]{8,}\b/g,
+  /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.(?:[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]*)/g
+];
+var TRUNCATED_SECRET_PREFIX_RE = /\b(?:eyJ|sk-|(?:nli|nlsa|nloa|nlor|nldc|nlpk|nlac|nlw)_|(?:AKIA|ASIA)|gh[pousr]_|github_pat_|xox[baprs]-)/;
+function isWhitespaceCode(code) {
+  return code === 32 || code >= 9 && code <= 13 || code === 160 || code === 5760 || code >= 8192 && code <= 8202 || code === 8232 || code === 8233 || code === 8239 || code === 8287 || code === 12288;
+}
+function isStrippedCode(code) {
+  if (code <= 8 || code >= 14 && code <= 31 || code >= 127 && code <= 159) {
+    return true;
+  }
+  if (code === 173 || code >= 8203 && code <= 8205 || code === 8288 || code === 65279) {
+    return true;
+  }
+  return code === 1564 || code === 8206 || code === 8207 || code >= 8234 && code <= 8238 || code >= 8294 && code <= 8297;
+}
+function scanSinglePass(value) {
+  const len = value.length;
+  let cleaned = "";
+  let cleanedLen = 0;
+  let pendingSpace = false;
+  let inToken = false;
+  let lastTokenStart = 0;
+  let i = 0;
+  while (i < len && i < RAW_SCAN_CEILING && cleanedLen < CLEANED_BUFFER_LIMIT) {
+    const code = value.charCodeAt(i);
+    if (isWhitespaceCode(code)) {
+      if (cleanedLen > 0) pendingSpace = true;
+      inToken = false;
+      i += 1;
+      continue;
+    }
+    if (isStrippedCode(code)) {
+      i += 1;
+      continue;
+    }
+    if (code >= 55296 && code <= 56319) {
+      if (i + 1 < len) {
+        const low = value.charCodeAt(i + 1);
+        if (low >= 56320 && low <= 57343) {
+          if (pendingSpace) {
+            cleaned += " ";
+            cleanedLen += 1;
+            pendingSpace = false;
+          }
+          if (!inToken) lastTokenStart = cleaned.length;
+          cleaned += value.slice(i, i + 2);
+          cleanedLen += 2;
+          inToken = true;
+          i += 2;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (code >= 56320 && code <= 57343) {
+      i += 1;
+      continue;
+    }
+    if (pendingSpace) {
+      cleaned += " ";
+      cleanedLen += 1;
+      pendingSpace = false;
+    }
+    if (!inToken) lastTokenStart = cleaned.length;
+    cleaned += value[i];
+    cleanedLen += 1;
+    inToken = true;
+    i += 1;
+  }
+  if (inToken && i < len) {
+    let extraRaw = 0;
+    while (i < len && extraRaw < MAX_TOKEN_CONTINUATION) {
+      const code = value.charCodeAt(i);
+      if (isWhitespaceCode(code)) break;
+      if (isStrippedCode(code)) {
+        i += 1;
+        extraRaw += 1;
+        continue;
+      }
+      if (code >= 55296 && code <= 56319) {
+        if (i + 1 < len) {
+          const low = value.charCodeAt(i + 1);
+          if (low >= 56320 && low <= 57343) {
+            cleaned += value.slice(i, i + 2);
+            i += 2;
+            extraRaw += 2;
+            continue;
+          }
+        }
+        i += 1;
+        extraRaw += 1;
+        continue;
+      }
+      if (code >= 56320 && code <= 57343) {
+        i += 1;
+        extraRaw += 1;
+        continue;
+      }
+      cleaned += value[i];
+      i += 1;
+      extraRaw += 1;
+    }
+    if (i < len && !isWhitespaceCode(value.charCodeAt(i))) {
+      const tail = cleaned.slice(lastTokenStart);
+      const prefixMatch = TRUNCATED_SECRET_PREFIX_RE.exec(tail);
+      if (prefixMatch) {
+        cleaned = `${cleaned.slice(0, lastTokenStart + prefixMatch.index)}[REDACTED]`;
+      } else {
+        const beforeToken = cleaned.slice(0, lastTokenStart);
+        if (/\bBearer $/i.test(beforeToken)) {
+          cleaned = beforeToken.replace(/\bBearer $/i, "[REDACTED]");
+        }
+      }
+    }
+  }
+  return cleaned;
+}
+function sanitizeTitle(value, maxCodePoints = MAX_TITLE_CODE_POINTS) {
+  try {
+    if (typeof value !== "string" || value.length === 0) return void 0;
+    if (!Number.isFinite(maxCodePoints) || maxCodePoints <= 0) return void 0;
+    const limit = Math.floor(maxCodePoints);
+    let scrubbed = scanSinglePass(value);
+    if (!scrubbed) return void 0;
+    for (const pattern of SECRET_PATTERNS) {
+      scrubbed = scrubbed.replace(pattern, "[REDACTED]");
+    }
+    const collapsed = scrubbed.replace(/\s+/g, " ").trim();
+    if (!collapsed) return void 0;
+    const capped = Array.from(collapsed).slice(0, limit).join("").trim();
+    return capped || void 0;
+  } catch {
+    return void 0;
+  }
+}
+function readBoundedRegularFile(filePath, maxBytes = MAX_GIT_FILE_BYTES) {
+  const linkStat = lstatSync(filePath);
+  if (linkStat.isSymbolicLink() || !linkStat.isFile()) return void 0;
+  const fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW);
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) return void 0;
+    const buffer = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+function parseGitHeadBranch(headContent) {
+  if (!headContent) return void 0;
+  const firstLine = headContent.split(/\r?\n/, 1)[0]?.trim();
+  if (!firstLine) return void 0;
+  const match = /^ref:\s+refs\/heads\/(.+)$/.exec(firstLine);
+  if (!match) return void 0;
+  return sanitizeTitle(match[1]);
+}
+function readGitBranchFromCwd(cwd) {
+  try {
+    if (typeof cwd !== "string" || !cwd.trim()) return void 0;
+    const startDir = resolve(cwd);
+    if (!statSync(startDir).isDirectory()) return void 0;
+    let current = startDir;
+    for (let depth = 0; depth < MAX_GIT_PARENT_DEPTH; depth += 1) {
+      const dotGitPath = join3(current, ".git");
+      let dotGitStat;
+      try {
+        dotGitStat = lstatSync(dotGitPath);
+      } catch {
+        const parent = dirname2(current);
+        if (parent === current) return void 0;
+        current = parent;
+        continue;
+      }
+      if (dotGitStat.isSymbolicLink()) return void 0;
+      if (dotGitStat.isDirectory()) {
+        return parseGitHeadBranch(readBoundedRegularFile(join3(dotGitPath, "HEAD")));
+      }
+      if (dotGitStat.isFile()) {
+        const pointer = readBoundedRegularFile(dotGitPath);
+        const firstLine = pointer?.split(/\r?\n/, 1)[0]?.trim();
+        const match = firstLine ? /^gitdir:\s*(.+)$/i.exec(firstLine) : null;
+        if (!match) return void 0;
+        const rawGitDir = match[1].trim();
+        if (!rawGitDir || rawGitDir.includes("\0")) return void 0;
+        const resolvedGitDir = isAbsolute(rawGitDir) ? rawGitDir : resolve(current, rawGitDir);
+        const gitDirStat = lstatSync(resolvedGitDir);
+        if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return void 0;
+        return parseGitHeadBranch(readBoundedRegularFile(join3(resolvedGitDir, "HEAD")));
+      }
+      return void 0;
+    }
+    return void 0;
+  } catch {
+    return void 0;
+  }
+}
+function extractRepoName(cwd) {
+  if (typeof cwd !== "string") return void 0;
+  const trimmedRaw = cwd.trim();
+  let end = trimmedRaw.length;
+  while (end > 0 && (trimmedRaw.charCodeAt(end - 1) === 47 || trimmedRaw.charCodeAt(end - 1) === 92)) {
+    end -= 1;
+  }
+  const trimmed = end === trimmedRaw.length ? trimmedRaw : trimmedRaw.slice(0, end);
+  if (!trimmed || trimmed === "." || trimmed === "..") return void 0;
+  if (/^[A-Za-z]:$/.test(trimmed)) return void 0;
+  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const base = lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed;
+  if (!base || base === "." || base === "..") return void 0;
+  return sanitizeTitle(base);
+}
+function extractAlnum(value, maxChars) {
+  let result = "";
+  const limit = Math.min(value.length, SHORT_ID_SCAN_LIMIT);
+  for (let i = 0; i < limit && result.length < maxChars; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122) {
+      result += value[i];
+    }
+  }
+  return result;
+}
+function shortSessionId(sessionId) {
+  try {
+    if (typeof sessionId !== "string" || !sessionId) return "session";
+    const prefixMatch = /^(?:sess|session|thread)_/i.exec(sessionId);
+    if (prefixMatch) {
+      const afterPrefix = extractAlnum(sessionId.slice(prefixMatch[0].length), SHORT_ID_LENGTH);
+      if (afterPrefix.length >= SHORT_ID_LENGTH) return afterPrefix;
+    }
+    const alnum = extractAlnum(sessionId, SHORT_ID_LENGTH);
+    return alnum || "session";
+  } catch {
+    return "session";
+  }
+}
+function extractPayloadSessionName(payload) {
+  return sanitizeTitle(payload.session_name) ?? sanitizeTitle(payload.thread_title) ?? sanitizeTitle(payload.custom_title);
+}
+function capPreservingSuffix(prefix, suffix, maxCodePoints = MAX_TITLE_CODE_POINTS) {
+  const limit = Number.isFinite(maxCodePoints) && maxCodePoints > 0 ? Math.floor(maxCodePoints) : MAX_TITLE_CODE_POINTS;
+  const suffixChars = Array.from(suffix);
+  const maxPrefix = Math.max(0, limit - suffixChars.length);
+  if (maxPrefix === 0) {
+    return suffixChars.slice(0, limit).join("").trim();
+  }
+  const prefixChars = Array.from(prefix);
+  const truncatedPrefix = prefixChars.length <= maxPrefix ? prefix : prefixChars.slice(0, maxPrefix).join("").trim();
+  return truncatedPrefix ? `${truncatedPrefix}${suffix}` : suffix.trim();
+}
+function resolveSessionTitle(input) {
+  try {
+    const env = input.env ?? process.env;
+    const fromEnv = sanitizeTitle(env["NEATLOGS_SESSION_NAME"]);
+    if (fromEnv) return fromEnv;
+    const fromPayload = sanitizeTitle(input.payloadSessionName) ?? sanitizeTitle(input.payloadThreadTitle) ?? sanitizeTitle(input.payloadCustomTitle);
+    if (fromPayload) return fromPayload;
+    const fromTranscript = sanitizeTitle(input.transcriptSessionTitle);
+    if (fromTranscript) return fromTranscript;
+    const fromPersisted = sanitizeTitle(input.persistedSessionName);
+    if (fromPersisted) return fromPersisted;
+    const shortId = shortSessionId(input.sessionId);
+    const repo = extractRepoName(input.cwd);
+    if (!repo) {
+      return `Session \xB7 ${shortId}`;
+    }
+    const branch = sanitizeTitle(input.transcriptGitBranch) ?? sanitizeTitle(input.persistedGitBranch) ?? readGitBranchFromCwd(input.cwd);
+    const suffix = ` \xB7 ${shortId}`;
+    const label = branch ? `${repo} (${branch})` : repo;
+    const sanitizedLabel = sanitizeTitle(label) ?? repo;
+    return capPreservingSuffix(sanitizedLabel, suffix, MAX_TITLE_CODE_POINTS);
+  } catch {
+    return `Session \xB7 ${shortSessionId(input?.sessionId)}`;
+  }
+}
+function formatTurnTitle(sessionTitle, turnNumber, maxCodePoints = MAX_TITLE_CODE_POINTS) {
+  try {
+    const safeTurnNumber = Number.isFinite(turnNumber) && turnNumber >= 1 ? Math.floor(turnNumber) : 1;
+    const suffix = ` \xB7 Turn ${safeTurnNumber}`;
+    const base = sanitizeTitle(sessionTitle, maxCodePoints) ?? "Session";
+    return capPreservingSuffix(base, suffix, maxCodePoints);
+  } catch {
+    return "Session \xB7 Turn 1";
+  }
+}
+
+// src/transcript.ts
+import {
+  closeSync as closeSync2,
+  existsSync as existsSync2,
+  fstatSync as fstatSync2,
+  openSync as openSync2,
+  readSync as readSync2
 } from "fs";
 var INITIAL_TAIL_BYTES = 1 * 1024 * 1024;
 var MAX_TAIL_BYTES = 64 * 1024 * 1024;
@@ -258,9 +574,9 @@ function containsTurnStart(text, turnId) {
 }
 function readTailContainingTurn(path, turnId) {
   if (!existsSync2(path)) return void 0;
-  const descriptor = openSync(path, "r");
+  const descriptor = openSync2(path, "r");
   try {
-    const size = fstatSync(descriptor).size;
+    const size = fstatSync2(descriptor).size;
     if (size === 0) return "";
     let bytes = Math.min(size, INITIAL_TAIL_BYTES);
     let text = "";
@@ -268,7 +584,7 @@ function readTailContainingTurn(path, turnId) {
     while (true) {
       start = size - bytes;
       const buffer = Buffer.allocUnsafe(bytes);
-      const read = readSync(descriptor, buffer, 0, bytes, start);
+      const read = readSync2(descriptor, buffer, 0, bytes, start);
       text = buffer.subarray(0, read).toString("utf8");
       if (containsTurnStart(text, turnId) || start === 0 || bytes >= MAX_TAIL_BYTES) break;
       bytes = Math.min(size, MAX_TAIL_BYTES, bytes * 2);
@@ -279,18 +595,18 @@ function readTailContainingTurn(path, turnId) {
     }
     return text;
   } finally {
-    closeSync(descriptor);
+    closeSync2(descriptor);
   }
 }
 function readSessionMetadataLine(path) {
   if (!existsSync2(path)) return void 0;
-  const descriptor = openSync(path, "r");
+  const descriptor = openSync2(path, "r");
   try {
-    const size = fstatSync(descriptor).size;
+    const size = fstatSync2(descriptor).size;
     if (size === 0) return void 0;
     const bytes = Math.min(size, INITIAL_TAIL_BYTES);
     const buffer = Buffer.allocUnsafe(bytes);
-    const read = readSync(descriptor, buffer, 0, bytes, 0);
+    const read = readSync2(descriptor, buffer, 0, bytes, 0);
     for (const line of buffer.subarray(0, read).toString("utf8").split("\n")) {
       try {
         const entry = JSON.parse(line);
@@ -300,7 +616,7 @@ function readSessionMetadataLine(path) {
     }
     return void 0;
   } finally {
-    closeSync(descriptor);
+    closeSync2(descriptor);
   }
 }
 function inspectCodexTranscriptSession(transcriptPath) {
@@ -380,6 +696,7 @@ function parseCodexTranscript(transcriptPath, requestedTurnId) {
     if (entry.type === "session_meta") {
       result.modelProvider ??= stringValue(payload.model_provider);
       result.sessionSource ??= stringValue(payload.source);
+      result.sessionTitle ??= stringValue(payload.title) ?? stringValue(payload.thread_title) ?? stringValue(payload.session_name);
       result.cliVersion ??= stringValue(payload.cli_version);
       result.originator ??= stringValue(payload.originator);
       const git = record(payload.git);
@@ -744,15 +1061,15 @@ function nanoStringToLong(value) {
     unsigned: true
   };
 }
-function encodeTraceRequest(spans, workflowName2) {
+function encodeTraceRequest(spans, workflowName) {
   const resourceAttributes = [
     { key: "service.name", value: { stringValue: "neatlogs.codex" } },
     { key: "service.version", value: { stringValue: PACKAGE_VERSION } },
     { key: "neatlogs.sdk.name", value: { stringValue: PACKAGE_NAME } },
     { key: "neatlogs.sdk.version", value: { stringValue: PACKAGE_VERSION } }
   ];
-  if (workflowName2) {
-    resourceAttributes.push({ key: "neatlogs.workflow_name", value: { stringValue: workflowName2 } });
+  if (workflowName) {
+    resourceAttributes.push({ key: "neatlogs.workflow_name", value: { stringValue: workflowName } });
   }
   const message = {
     resourceSpans: [
@@ -797,7 +1114,7 @@ var TraceExporter = class {
   options;
   timeoutMs;
   fetchImpl;
-  async exportSpans(spans, workflowName2) {
+  async exportSpans(spans, workflowName) {
     if (spans.length === 0) return "success";
     if (!this.options.apiKey) return "terminal";
     const controller = new AbortController();
@@ -809,7 +1126,7 @@ var TraceExporter = class {
           "Content-Type": "application/x-protobuf",
           "x-api-key": this.options.apiKey
         },
-        body: encodeTraceRequest(spans, workflowName2),
+        body: encodeTraceRequest(spans, workflowName),
         signal: controller.signal
       });
       if (response.ok) return "success";
@@ -874,6 +1191,30 @@ function resolveTurnId(payload, state) {
 function readSessionState(payload, state) {
   return state.read(payload.session_id, "session") ?? {};
 }
+function persistSessionMetadata(payload, state, transcript, overwriteBaseFields = false) {
+  const existing = readSessionState(payload, state);
+  const explicitName = extractPayloadSessionName(payload);
+  const transcriptName = sanitizeTitle(transcript?.sessionTitle);
+  const transcriptBranch = sanitizeTitle(transcript?.gitBranch);
+  const updated = {
+    source: overwriteBaseFields ? payload.source ?? existing.source : existing.source ?? payload.source,
+    model: overwriteBaseFields ? payload.model ?? existing.model : existing.model ?? payload.model,
+    cwd: overwriteBaseFields ? payload.cwd ?? existing.cwd : existing.cwd ?? payload.cwd,
+    permissionMode: overwriteBaseFields ? payload.permission_mode ?? existing.permissionMode : existing.permissionMode ?? payload.permission_mode,
+    sessionName: explicitName ?? transcriptName ?? existing.sessionName,
+    gitBranch: transcriptBranch ?? existing.gitBranch
+  };
+  if (updated.source !== existing.source || updated.model !== existing.model || updated.cwd !== existing.cwd || updated.permissionMode !== existing.permissionMode || updated.sessionName !== existing.sessionName || updated.gitBranch !== existing.gitBranch) {
+    state.write(payload.session_id, "session", updated);
+  }
+  return updated;
+}
+function allocateTurnNumber(state, sessionId) {
+  const current = state.read(sessionId, "turn-count")?.count ?? 0;
+  const next = Number.isFinite(current) && current >= 0 ? Math.floor(current) + 1 : 1;
+  state.write(sessionId, "turn-count", { count: next });
+  return next;
+}
 function ensureTurnState(payload, state, now) {
   const turnId = resolveTurnId(payload, state);
   const key = turnStateKey(turnId);
@@ -882,6 +1223,7 @@ function ensureTurnState(payload, state, now) {
   const session = readSessionState(payload, state);
   const created = {
     turnId,
+    turnNumber: allocateTurnNumber(state, payload.session_id),
     prompt: payload.prompt,
     startMs: now,
     model: payload.model ?? session.model,
@@ -908,10 +1250,6 @@ function traceId(payload, turnId) {
 }
 function rootSpanId(payload, turnId) {
   return deterministicId(`codex:${payload.session_id}:${turnId}:root`, 8);
-}
-function workflowName(turn) {
-  const normalized = turn.prompt?.replace(/\s+/g, " ").trim();
-  return normalized ? truncate(normalized, 80) : "codex";
 }
 function attributes(values) {
   return values.filter((value) => value !== void 0);
@@ -990,21 +1328,34 @@ function rootAndCompletionSpans(payload, config, turn, endMs, transcript, sessio
   const rootId = rootSpanId(payload, turn.turnId);
   const turnStatus = transcript?.turnStatus ?? (payload.hook_event_name === "SessionEnd" ? "incomplete" : "ok");
   const turnError = errorText(transcript?.turnError);
+  const sessionTitle = resolveSessionTitle({
+    sessionId: payload.session_id,
+    cwd: turn.cwd ?? payload.cwd ?? session.cwd,
+    payloadSessionName: payload.session_name,
+    payloadThreadTitle: payload.thread_title,
+    payloadCustomTitle: payload.custom_title,
+    transcriptSessionTitle: transcript?.sessionTitle,
+    persistedSessionName: session.sessionName,
+    transcriptGitBranch: transcript?.gitBranch,
+    persistedGitBranch: session.gitBranch
+  });
+  const turnTitle = formatTurnTitle(sessionTitle, turn.turnNumber ?? 1);
   const root = {
     traceId: traceId(payload, turn.turnId),
     spanId: rootId,
-    name: workflowName(turn),
+    name: turnTitle,
     kind: 1,
     startTimeUnixNano: msToNanoString(Math.min(turn.startMs, endMs)),
     endTimeUnixNano: msToNanoString(endMs),
     attributes: attributes([
       attrString("neatlogs.session.id", payload.session_id),
+      attrString("neatlogs.session.name", sessionTitle),
       attrString(
         "neatlogs.llm.model_name",
         transcript?.model ?? payload.model ?? turn.model
       ),
       attrString("neatlogs.span.kind", "WORKFLOW"),
-      attrString("neatlogs.workflow_name", workflowName(turn)),
+      attrString("neatlogs.workflow_name", DEFAULT_WORKFLOW_NAME),
       attrString("neatlogs.llm.provider", transcript?.modelProvider ?? "openai"),
       attrString("neatlogs.llm.request_type", "generateText"),
       attrString("neatlogs.llm.effort_level", transcript?.effort),
@@ -1156,20 +1507,17 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
   const eventName = payload.hook_event_name;
   switch (eventName) {
     case "SessionStart": {
-      const existing = readSessionState(payload, state);
-      state.write(payload.session_id, "session", {
-        source: payload.source ?? existing.source,
-        model: payload.model ?? existing.model,
-        cwd: payload.cwd ?? existing.cwd,
-        permissionMode: payload.permission_mode ?? existing.permissionMode
-      });
-      return { spans: [] };
+      persistSessionMetadata(payload, state, void 0, true);
+      return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "UserPromptSubmit": {
       const turnId = resolveTurnId(payload, state);
-      const session = readSessionState(payload, state);
+      const session = persistSessionMetadata(payload, state);
+      const existing = state.read(payload.session_id, turnStateKey(turnId));
+      const turnNumber = existing && !existing.completed && typeof existing.turnNumber === "number" ? existing.turnNumber : allocateTurnNumber(state, payload.session_id);
       const turn = {
         turnId,
+        turnNumber,
         prompt: payload.prompt,
         startMs: now,
         model: payload.model ?? session.model,
@@ -1178,9 +1526,10 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
       };
       state.write(payload.session_id, turnStateKey(turnId), turn);
       state.write(payload.session_id, "active-turn", { turnId });
-      return { spans: [], workflowName: workflowName(turn) };
+      return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "PreToolUse": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       if (payload.tool_use_id) {
         state.write(
@@ -1189,9 +1538,10 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
           { startMs: now }
         );
       }
-      return { spans: [], workflowName: workflowName(turn) };
+      return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "PostToolUse": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       const timing = payload.tool_use_id ? state.read(payload.session_id, toolStateKey(turn.turnId, payload.tool_use_id)) : void 0;
       if (payload.tool_use_id) {
@@ -1219,9 +1569,10 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
         ],
         error ? { code: SpanStatusCode.ERROR, message: error } : { code: SpanStatusCode.OK }
       );
-      return { spans: [span], compatibilityEvents, workflowName: workflowName(turn) };
+      return { spans: [span], compatibilityEvents, workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "PermissionRequest": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       const span = createChildSpan(
         payload,
@@ -1237,7 +1588,7 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
           attrString("neatlogs.tool.output", "Permission requested")
         ]
       );
-      return { spans: [span], workflowName: workflowName(turn) };
+      return { spans: [span], workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "SubagentStart": {
       const turn = ensureActiveParentTurnState(payload, state, now);
@@ -1268,7 +1619,7 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
       return {
         spans: [taskCreated],
         compatibilityEvents,
-        workflowName: workflowName(turn)
+        workflowName: DEFAULT_WORKFLOW_NAME
       };
     }
     case "SubagentStop": {
@@ -1324,11 +1675,12 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
       return {
         spans: [span, ...llmSpans, ...toolSpans],
         compatibilityEvents,
-        workflowName: workflowName(turn)
+        workflowName: DEFAULT_WORKFLOW_NAME
       };
     }
     case "PreCompact":
     case "PostCompact": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       const phase = eventName === "PreCompact" ? "before" : "after";
       const span = createChildSpan(
@@ -1344,13 +1696,13 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
           attrString("neatlogs.output.value", phase)
         ]
       );
-      return { spans: [span], workflowName: workflowName(turn) };
+      return { spans: [span], workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "Stop": {
       const turn = ensureTurnState(payload, state, now);
-      const session = readSessionState(payload, state);
       const spans = [];
       const transcript = payload.transcript_path ? parseCodexTranscriptWithRetry(payload.transcript_path, turn.turnId) : void 0;
+      const session = persistSessionMetadata(payload, state, transcript);
       if (transcript && transcript.phases.length > 0) {
         spans.push(...transcriptLLMSpans(payload, turn, transcript));
       } else if (payload.last_assistant_message) {
@@ -1376,40 +1728,40 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
       }
       spans.push(...rootAndCompletionSpans(payload, config, turn, now, transcript, session));
       state.write(payload.session_id, turnStateKey(turn.turnId), { ...turn, completed: true });
-      return { spans, workflowName: workflowName(turn) };
+      return { spans, workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "Interrupt": {
       const turn = ensureTurnState(payload, state, now);
-      const session = readSessionState(payload, state);
+      const session = persistSessionMetadata(payload, state);
       const spans = rootAndCompletionSpans(payload, config, turn, now, void 0, session);
       spans[0].attributes = spans[0].attributes.filter(
         (attribute) => attribute.key !== "neatlogs.workflow.turn_status"
       );
       spans[0].attributes.push(attrString("neatlogs.workflow.turn_status", "interrupted"));
       state.write(payload.session_id, turnStateKey(turn.turnId), { ...turn, completed: true });
-      return { spans, workflowName: workflowName(turn) };
+      return { spans, workflowName: DEFAULT_WORKFLOW_NAME };
     }
     case "SessionEnd": {
       const active = activeTurn(state, payload.session_id);
-      if (!active) return { spans: [], cleanupSession: true };
+      if (!active) return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME, cleanupSession: true };
       const turn = state.read(payload.session_id, turnStateKey(active.turnId));
-      if (!turn) return { spans: [], cleanupSession: true };
+      if (!turn) return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME, cleanupSession: true };
       if (turn.completed) {
         return {
           spans: [sessionEndSpan(payload, turn, now)],
-          workflowName: workflowName(turn),
+          workflowName: DEFAULT_WORKFLOW_NAME,
           cleanupSession: true
         };
       }
-      const session = readSessionState(payload, state);
       const transcript = payload.transcript_path ? parseCodexTranscript(payload.transcript_path, turn.turnId) : void 0;
+      const session = persistSessionMetadata(payload, state, transcript);
       return {
         spans: [
           ...transcript ? transcriptLLMSpans(payload, turn, transcript) : [],
           ...rootAndCompletionSpans(payload, config, turn, now, transcript, session),
           sessionEndSpan(payload, turn, now)
         ],
-        workflowName: workflowName(turn),
+        workflowName: DEFAULT_WORKFLOW_NAME,
         cleanupSession: true
       };
     }
@@ -1420,19 +1772,19 @@ function mapHookEvent(payload, config, state, now = Date.now()) {
 
 // src/spool.ts
 import {
-  closeSync as closeSync2,
+  closeSync as closeSync3,
   existsSync as existsSync3,
   mkdirSync as mkdirSync3,
-  openSync as openSync2,
+  openSync as openSync3,
   readFileSync as readFileSync3,
   readdirSync,
   renameSync as renameSync2,
   rmSync,
-  statSync,
+  statSync as statSync2,
   writeFileSync as writeFileSync2
 } from "fs";
 import { randomUUID as randomUUID2 } from "crypto";
-import { join as join3 } from "path";
+import { join as join4 } from "path";
 function serializeSpan(span) {
   return {
     ...span,
@@ -1452,22 +1804,22 @@ function deserializeSpan(span) {
 var SpanSpool = class {
   constructor(root) {
     this.root = root;
-    this.pendingDirectory = join3(root, "spool", "pending");
-    this.lockPath = join3(root, "spool", "drain.lock");
+    this.pendingDirectory = join4(root, "spool", "pending");
+    this.lockPath = join4(root, "spool", "drain.lock");
   }
   root;
   pendingDirectory;
   lockPath;
-  enqueue(spans, workflowName2) {
+  enqueue(spans, workflowName) {
     if (spans.length === 0) return void 0;
     mkdirSync3(this.pendingDirectory, { recursive: true, mode: 448 });
     const filename = `${Date.now()}-${process.pid}-${randomUUID2()}.json`;
-    const destination = join3(this.pendingDirectory, filename);
+    const destination = join4(this.pendingDirectory, filename);
     const temporary = `${destination}.tmp`;
     const batch = {
       version: 1,
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-      workflowName: workflowName2,
+      workflowName,
       spans: spans.map(serializeSpan)
     };
     writeFileSync2(temporary, JSON.stringify(batch), { encoding: "utf8", mode: 384 });
@@ -1476,17 +1828,17 @@ var SpanSpool = class {
   }
   pendingFiles() {
     if (!existsSync3(this.pendingDirectory)) return [];
-    return readdirSync(this.pendingDirectory).filter((name) => name.endsWith(".json")).sort().map((name) => join3(this.pendingDirectory, name));
+    return readdirSync(this.pendingDirectory).filter((name) => name.endsWith(".json")).sort().map((name) => join4(this.pendingDirectory, name));
   }
   acquireLock() {
-    mkdirSync3(join3(this.root, "spool"), { recursive: true, mode: 448 });
+    mkdirSync3(join4(this.root, "spool"), { recursive: true, mode: 448 });
     try {
-      return openSync2(this.lockPath, "wx", 384);
+      return openSync3(this.lockPath, "wx", 384);
     } catch {
       try {
-        if (Date.now() - statSync(this.lockPath).mtimeMs > 3e4) {
+        if (Date.now() - statSync2(this.lockPath).mtimeMs > 3e4) {
           rmSync(this.lockPath, { force: true });
-          return openSync2(this.lockPath, "wx", 384);
+          return openSync3(this.lockPath, "wx", 384);
         }
       } catch {
         return void 0;
@@ -1495,7 +1847,7 @@ var SpanSpool = class {
     }
   }
   releaseLock(descriptor) {
-    closeSync2(descriptor);
+    closeSync3(descriptor);
     rmSync(this.lockPath, { force: true });
   }
   async drain(exporter, maxBatches = 8) {
@@ -1540,7 +1892,7 @@ import {
 } from "fs";
 import { createHash as createHash2, randomUUID as randomUUID3 } from "crypto";
 import { homedir as homedir2 } from "os";
-import { join as join4 } from "path";
+import { join as join5 } from "path";
 function safeSegment(value) {
   const readable = value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "unknown";
   const hash = createHash2("sha256").update(value).digest("hex").slice(0, 12);
@@ -1548,9 +1900,9 @@ function safeSegment(value) {
 }
 function getRuntimeRoot(env = process.env) {
   if (env.NEATLOGS_STATE_DIR) return env.NEATLOGS_STATE_DIR;
-  if (env.PLUGIN_DATA) return join4(env.PLUGIN_DATA, "runtime");
-  if (env.LOCALAPPDATA) return join4(env.LOCALAPPDATA, "neatlogs-codex");
-  return join4(env.XDG_STATE_HOME ?? join4(homedir2(), ".local", "state"), "neatlogs-codex");
+  if (env.PLUGIN_DATA) return join5(env.PLUGIN_DATA, "runtime");
+  if (env.LOCALAPPDATA) return join5(env.LOCALAPPDATA, "neatlogs-codex");
+  return join5(env.XDG_STATE_HOME ?? join5(homedir2(), ".local", "state"), "neatlogs-codex");
 }
 var StateStore = class {
   constructor(root = getRuntimeRoot()) {
@@ -1558,16 +1910,16 @@ var StateStore = class {
   }
   root;
   sessionDirectory(sessionId) {
-    return join4(this.root, "sessions", safeSegment(sessionId));
+    return join5(this.root, "sessions", safeSegment(sessionId));
   }
   statePath(sessionId, key) {
-    return join4(this.sessionDirectory(sessionId), `${safeSegment(key)}.json`);
+    return join5(this.sessionDirectory(sessionId), `${safeSegment(key)}.json`);
   }
   write(sessionId, key, value) {
     const directory = this.sessionDirectory(sessionId);
     mkdirSync4(directory, { recursive: true, mode: 448 });
     const destination = this.statePath(sessionId, key);
-    const temporary = join4(directory, `.state-${process.pid}-${randomUUID3()}.tmp`);
+    const temporary = join5(directory, `.state-${process.pid}-${randomUUID3()}.tmp`);
     writeFileSync3(temporary, JSON.stringify(value), { encoding: "utf8", mode: 384 });
     renameSync3(temporary, destination);
   }
@@ -1591,11 +1943,11 @@ var StateStore = class {
 // src/hook-handler.ts
 function readStdin() {
   if (process.stdin.isTTY) return Promise.resolve("");
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const chunks = [];
     process.stdin.on("data", (chunk) => chunks.push(chunk));
-    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    process.stdin.on("error", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("end", () => resolve2(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", () => resolve2(Buffer.concat(chunks).toString("utf8")));
   });
 }
 async function handleHook(rawInput, dependencies = {}) {
@@ -1655,16 +2007,16 @@ import {
 } from "fs";
 import { randomUUID as randomUUID4 } from "crypto";
 import { homedir as homedir3 } from "os";
-import { dirname as dirname2, join as join5 } from "path";
+import { dirname as dirname3, join as join6 } from "path";
 var OWNED_COMMAND = /(?:^|[\\/\s"'])neatlogs-codex(?:\.cmd)?(?:\s|$|["'])/i;
 function targetDirectory(scope, projectDirectory, home) {
-  return scope === "global" ? join5(home, ".codex") : join5(projectDirectory, ".codex");
+  return scope === "global" ? join6(home, ".codex") : join6(projectDirectory, ".codex");
 }
 function targetPaths(scope, projectDirectory = process.cwd(), home = homedir3()) {
   const directory = targetDirectory(scope, projectDirectory, home);
   return {
-    hooksPath: join5(directory, "hooks.json"),
-    configPath: join5(directory, "config.toml")
+    hooksPath: join6(directory, "hooks.json"),
+    configPath: join6(directory, "config.toml")
   };
 }
 function containsInlineHooks(configPath) {
@@ -1689,9 +2041,9 @@ function readHooksFile(path) {
   return parsed;
 }
 function writeHooksFile(path, file) {
-  const directory = dirname2(path);
+  const directory = dirname3(path);
   mkdirSync5(directory, { recursive: true, mode: 448 });
-  const temporary = join5(directory, `.hooks-${process.pid}-${randomUUID4()}.tmp`);
+  const temporary = join6(directory, `.hooks-${process.pid}-${randomUUID4()}.tmp`);
   writeFileSync4(temporary, `${JSON.stringify(file, null, 2)}
 `, {
     encoding: "utf8",
@@ -1795,10 +2147,14 @@ function removeHooksFileIfEmpty(path) {
 export {
   CODEX_COMPATIBILITY_EVENTS,
   CODEX_COMPATIBILITY_EVENT_SUPPORT,
+  DEFAULT_WORKFLOW_NAME,
+  MAX_TITLE_CODE_POINTS,
   SpanSpool,
   StateStore,
   TraceExporter,
   deriveCodexCompatibilityEvents,
+  extractPayloadSessionName,
+  formatTurnTitle,
   getConfigPath,
   getRuntimeRoot,
   handleHook,
@@ -1808,7 +2164,11 @@ export {
   mapHookEvent,
   parseCodexTranscript,
   parseCodexTranscriptWithRetry,
+  readGitBranchFromCwd,
   registerHooks,
+  resolveSessionTitle,
+  sanitizeTitle,
+  shortSessionId,
   unregisterHooks,
   updateConfig
 };

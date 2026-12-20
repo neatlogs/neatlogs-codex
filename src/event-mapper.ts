@@ -4,6 +4,13 @@ import {
   deriveCodexCompatibilityEvents,
   type DerivedCodexCompatibilityEvent,
 } from "./compatibility-events";
+import {
+  DEFAULT_WORKFLOW_NAME,
+  extractPayloadSessionName,
+  formatTurnTitle,
+  resolveSessionTitle,
+  sanitizeTitle,
+} from "./session-naming";
 import type { StateStore } from "./state-store";
 import {
   parseCodexTranscript,
@@ -28,14 +35,21 @@ interface SessionState {
   model?: string;
   cwd?: string;
   permissionMode?: string;
+  sessionName?: string;
+  gitBranch?: string;
 }
 
 interface ActiveTurnState {
   turnId: string;
 }
 
+interface TurnCountState {
+  count: number;
+}
+
 export interface TurnState {
   turnId: string;
+  turnNumber: number;
   prompt?: string;
   startMs: number;
   model?: string;
@@ -117,6 +131,52 @@ function readSessionState(payload: CodexHookPayload, state: StateStore): Session
   return state.read<SessionState>(payload.session_id, "session") ?? {};
 }
 
+function persistSessionMetadata(
+  payload: CodexHookPayload,
+  state: StateStore,
+  transcript?: CodexTranscriptSummary,
+  overwriteBaseFields = false,
+): SessionState {
+  const existing = readSessionState(payload, state);
+  const explicitName = extractPayloadSessionName(payload);
+  const transcriptName = sanitizeTitle(transcript?.sessionTitle);
+  const transcriptBranch = sanitizeTitle(transcript?.gitBranch);
+  const updated: SessionState = {
+    source: overwriteBaseFields
+      ? (payload.source ?? existing.source)
+      : (existing.source ?? payload.source),
+    model: overwriteBaseFields
+      ? (payload.model ?? existing.model)
+      : (existing.model ?? payload.model),
+    cwd: overwriteBaseFields
+      ? (payload.cwd ?? existing.cwd)
+      : (existing.cwd ?? payload.cwd),
+    permissionMode: overwriteBaseFields
+      ? (payload.permission_mode ?? existing.permissionMode)
+      : (existing.permissionMode ?? payload.permission_mode),
+    sessionName: explicitName ?? transcriptName ?? existing.sessionName,
+    gitBranch: transcriptBranch ?? existing.gitBranch,
+  };
+  if (
+    updated.source !== existing.source ||
+    updated.model !== existing.model ||
+    updated.cwd !== existing.cwd ||
+    updated.permissionMode !== existing.permissionMode ||
+    updated.sessionName !== existing.sessionName ||
+    updated.gitBranch !== existing.gitBranch
+  ) {
+    state.write<SessionState>(payload.session_id, "session", updated);
+  }
+  return updated;
+}
+
+function allocateTurnNumber(state: StateStore, sessionId: string): number {
+  const current = state.read<TurnCountState>(sessionId, "turn-count")?.count ?? 0;
+  const next = Number.isFinite(current) && current >= 0 ? Math.floor(current) + 1 : 1;
+  state.write<TurnCountState>(sessionId, "turn-count", { count: next });
+  return next;
+}
+
 function ensureTurnState(
   payload: CodexHookPayload,
   state: StateStore,
@@ -129,6 +189,7 @@ function ensureTurnState(
   const session = readSessionState(payload, state);
   const created: TurnState = {
     turnId,
+    turnNumber: allocateTurnNumber(state, payload.session_id),
     prompt: payload.prompt,
     startMs: now,
     model: payload.model ?? session.model,
@@ -162,11 +223,6 @@ function traceId(payload: CodexHookPayload, turnId: string): Uint8Array {
 
 function rootSpanId(payload: CodexHookPayload, turnId: string): Uint8Array {
   return deterministicId(`codex:${payload.session_id}:${turnId}:root`, 8);
-}
-
-function workflowName(turn: TurnState): string {
-  const normalized = turn.prompt?.replace(/\s+/g, " ").trim();
-  return normalized ? truncate(normalized, 80) : "codex";
 }
 
 function attributes(values: Array<OtlpKeyValue | undefined>): OtlpKeyValue[] {
@@ -278,21 +334,34 @@ function rootAndCompletionSpans(
   const turnStatus = transcript?.turnStatus ??
     (payload.hook_event_name === "SessionEnd" ? "incomplete" : "ok");
   const turnError = errorText(transcript?.turnError);
+  const sessionTitle = resolveSessionTitle({
+    sessionId: payload.session_id,
+    cwd: turn.cwd ?? payload.cwd ?? session.cwd,
+    payloadSessionName: payload.session_name,
+    payloadThreadTitle: payload.thread_title,
+    payloadCustomTitle: payload.custom_title,
+    transcriptSessionTitle: transcript?.sessionTitle,
+    persistedSessionName: session.sessionName,
+    transcriptGitBranch: transcript?.gitBranch,
+    persistedGitBranch: session.gitBranch,
+  });
+  const turnTitle = formatTurnTitle(sessionTitle, turn.turnNumber ?? 1);
   const root: OtlpSpan = {
     traceId: traceId(payload, turn.turnId),
     spanId: rootId,
-    name: workflowName(turn),
+    name: turnTitle,
     kind: 1,
     startTimeUnixNano: msToNanoString(Math.min(turn.startMs, endMs)),
     endTimeUnixNano: msToNanoString(endMs),
     attributes: attributes([
       attrString("neatlogs.session.id", payload.session_id),
+      attrString("neatlogs.session.name", sessionTitle),
       attrString(
         "neatlogs.llm.model_name",
         transcript?.model ?? payload.model ?? turn.model,
       ),
       attrString("neatlogs.span.kind", "WORKFLOW"),
-      attrString("neatlogs.workflow_name", workflowName(turn)),
+      attrString("neatlogs.workflow_name", DEFAULT_WORKFLOW_NAME),
       attrString("neatlogs.llm.provider", transcript?.modelProvider ?? "openai"),
       attrString("neatlogs.llm.request_type", "generateText"),
       attrString("neatlogs.llm.effort_level", transcript?.effort),
@@ -489,21 +558,21 @@ export function mapHookEvent(
   const eventName = payload.hook_event_name;
   switch (eventName) {
     case "SessionStart": {
-      const existing = readSessionState(payload, state);
-      state.write<SessionState>(payload.session_id, "session", {
-        source: payload.source ?? existing.source,
-        model: payload.model ?? existing.model,
-        cwd: payload.cwd ?? existing.cwd,
-        permissionMode: payload.permission_mode ?? existing.permissionMode,
-      });
-      return { spans: [] };
+      persistSessionMetadata(payload, state, undefined, true);
+      return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "UserPromptSubmit": {
       const turnId = resolveTurnId(payload, state);
-      const session = readSessionState(payload, state);
+      const session = persistSessionMetadata(payload, state);
+      const existing = state.read<TurnState>(payload.session_id, turnStateKey(turnId));
+      const turnNumber =
+        existing && !existing.completed && typeof existing.turnNumber === "number"
+          ? existing.turnNumber
+          : allocateTurnNumber(state, payload.session_id);
       const turn: TurnState = {
         turnId,
+        turnNumber,
         prompt: payload.prompt,
         startMs: now,
         model: payload.model ?? session.model,
@@ -512,10 +581,11 @@ export function mapHookEvent(
       };
       state.write(payload.session_id, turnStateKey(turnId), turn);
       state.write<ActiveTurnState>(payload.session_id, "active-turn", { turnId });
-      return { spans: [], workflowName: workflowName(turn) };
+      return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "PreToolUse": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       if (payload.tool_use_id) {
         state.write<TimingState>(
@@ -524,10 +594,11 @@ export function mapHookEvent(
           { startMs: now },
         );
       }
-      return { spans: [], workflowName: workflowName(turn) };
+      return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "PostToolUse": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       const timing = payload.tool_use_id
         ? state.read<TimingState>(payload.session_id, toolStateKey(turn.turnId, payload.tool_use_id))
@@ -559,10 +630,11 @@ export function mapHookEvent(
           ? { code: SpanStatusCode.ERROR, message: error }
           : { code: SpanStatusCode.OK },
       );
-      return { spans: [span], compatibilityEvents, workflowName: workflowName(turn) };
+      return { spans: [span], compatibilityEvents, workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "PermissionRequest": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       const span = createChildSpan(
         payload,
@@ -578,7 +650,7 @@ export function mapHookEvent(
           attrString("neatlogs.tool.output", "Permission requested"),
         ],
       );
-      return { spans: [span], workflowName: workflowName(turn) };
+      return { spans: [span], workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "SubagentStart": {
@@ -610,7 +682,7 @@ export function mapHookEvent(
       return {
         spans: [taskCreated],
         compatibilityEvents,
-        workflowName: workflowName(turn),
+        workflowName: DEFAULT_WORKFLOW_NAME,
       };
     }
 
@@ -681,12 +753,13 @@ export function mapHookEvent(
       return {
         spans: [span, ...llmSpans, ...toolSpans],
         compatibilityEvents,
-        workflowName: workflowName(turn),
+        workflowName: DEFAULT_WORKFLOW_NAME,
       };
     }
 
     case "PreCompact":
     case "PostCompact": {
+      if (extractPayloadSessionName(payload)) persistSessionMetadata(payload, state);
       const turn = ensureTurnState(payload, state, now);
       const phase = eventName === "PreCompact" ? "before" : "after";
       const span = createChildSpan(
@@ -702,16 +775,16 @@ export function mapHookEvent(
           attrString("neatlogs.output.value", phase),
         ],
       );
-      return { spans: [span], workflowName: workflowName(turn) };
+      return { spans: [span], workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "Stop": {
       const turn = ensureTurnState(payload, state, now);
-      const session = readSessionState(payload, state);
       const spans: OtlpSpan[] = [];
       const transcript = payload.transcript_path
         ? parseCodexTranscriptWithRetry(payload.transcript_path, turn.turnId)
         : undefined;
+      const session = persistSessionMetadata(payload, state, transcript);
       if (transcript && transcript.phases.length > 0) {
         spans.push(...transcriptLLMSpans(payload, turn, transcript));
       } else if (payload.last_assistant_message) {
@@ -737,44 +810,44 @@ export function mapHookEvent(
       }
       spans.push(...rootAndCompletionSpans(payload, config, turn, now, transcript, session));
       state.write(payload.session_id, turnStateKey(turn.turnId), { ...turn, completed: true });
-      return { spans, workflowName: workflowName(turn) };
+      return { spans, workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "Interrupt": {
       const turn = ensureTurnState(payload, state, now);
-      const session = readSessionState(payload, state);
+      const session = persistSessionMetadata(payload, state);
       const spans = rootAndCompletionSpans(payload, config, turn, now, undefined, session);
       spans[0].attributes = spans[0].attributes.filter(
         (attribute) => attribute.key !== "neatlogs.workflow.turn_status",
       );
       spans[0].attributes.push(attrString("neatlogs.workflow.turn_status", "interrupted")!);
       state.write(payload.session_id, turnStateKey(turn.turnId), { ...turn, completed: true });
-      return { spans, workflowName: workflowName(turn) };
+      return { spans, workflowName: DEFAULT_WORKFLOW_NAME };
     }
 
     case "SessionEnd": {
       const active = activeTurn(state, payload.session_id);
-      if (!active) return { spans: [], cleanupSession: true };
+      if (!active) return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME, cleanupSession: true };
       const turn = state.read<TurnState>(payload.session_id, turnStateKey(active.turnId));
-      if (!turn) return { spans: [], cleanupSession: true };
+      if (!turn) return { spans: [], workflowName: DEFAULT_WORKFLOW_NAME, cleanupSession: true };
       if (turn.completed) {
         return {
           spans: [sessionEndSpan(payload, turn, now)],
-          workflowName: workflowName(turn),
+          workflowName: DEFAULT_WORKFLOW_NAME,
           cleanupSession: true,
         };
       }
-      const session = readSessionState(payload, state);
       const transcript = payload.transcript_path
         ? parseCodexTranscript(payload.transcript_path, turn.turnId)
         : undefined;
+      const session = persistSessionMetadata(payload, state, transcript);
       return {
         spans: [
           ...(transcript ? transcriptLLMSpans(payload, turn, transcript) : []),
           ...rootAndCompletionSpans(payload, config, turn, now, transcript, session),
           sessionEndSpan(payload, turn, now),
         ],
-        workflowName: workflowName(turn),
+        workflowName: DEFAULT_WORKFLOW_NAME,
         cleanupSession: true,
       };
     }
