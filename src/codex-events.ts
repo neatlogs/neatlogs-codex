@@ -36,6 +36,9 @@ export interface CodexHookPayload {
   agent_transcript_path?: string | null;
   stop_hook_active?: boolean;
   last_assistant_message?: string | null;
+  session_name?: string;
+  thread_title?: string;
+  custom_title?: string;
 }
 
 export function isCodexHookPayload(value: unknown): value is CodexHookPayload {

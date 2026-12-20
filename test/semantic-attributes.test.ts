@@ -128,6 +128,7 @@ describe("Neatlogs semantic attribute contract", () => {
 
     expect(unsupported).toEqual([]);
     expect(emittedKeys).toContain("neatlogs.workflow_name");
+    expect(emittedKeys).toContain("neatlogs.session.name");
     expect(emittedKeys).toContain("neatlogs.task_id");
     expect(emittedKeys).toContain("error.message");
     expect(emittedKeys).toContain("neatlogs.workflow.permission_mode");
@@ -140,5 +141,6 @@ describe("Neatlogs semantic attribute contract", () => {
       .map((key) => key.slice("neatlogs.".length));
     expect(simplifiedCustomKeys).toContain("workflow.permission_mode");
     expect(simplifiedCustomKeys).toContain("workflow.cwd");
+    expect(simplifiedCustomKeys).toContain("session.name");
   });
 });

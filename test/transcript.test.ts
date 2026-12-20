@@ -242,4 +242,21 @@ describe("parseCodexTranscript", () => {
       isSubagent: true,
     });
   });
+
+  it("extracts optional session_meta title fields into sessionTitle", () => {
+    for (const [metaPayload, expected] of [
+      [{ title: "Primary Title", thread_title: "Secondary", session_name: "Tertiary" }, "Primary Title"],
+      [{ thread_title: "Thread Title", session_name: "Tertiary" }, "Thread Title"],
+      [{ session_name: "Session Name" }, "Session Name"],
+    ] as const) {
+      writeFileSync(
+        transcriptPath,
+        `${[
+          line("2026-08-18T00:00:00.000Z", "session_meta", { ...metaPayload }),
+          line("2026-08-18T00:00:01.000Z", "event_msg", { type: "task_started", turn_id: "turn-1" }),
+        ].join("\n")}\n`,
+      );
+      expect(parseCodexTranscript(transcriptPath, "turn-1")?.sessionTitle).toBe(expected);
+    }
+  });
 });
