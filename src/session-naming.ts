@@ -15,7 +15,7 @@ export const MAX_TITLE_CODE_POINTS = 255;
 
 const RAW_SCAN_CEILING = 65_536;
 const CLEANED_BUFFER_LIMIT = 1_024;
-const MAX_TOKEN_CONTINUATION = 512;
+const MAX_TOKEN_CONTINUATION = 8_192;
 const MAX_GIT_FILE_BYTES = 4_096;
 const MAX_GIT_PARENT_DEPTH = 32;
 const SHORT_ID_LENGTH = 8;
@@ -29,8 +29,11 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.(?:[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]*)/g,
 ];
+
+const TRUNCATED_SECRET_PREFIX_RE =
+  /\b(?:eyJ|sk-|(?:nli|nlsa|nloa|nlor|nldc|nlpk|nlac|nlw)_|(?:AKIA|ASIA)|gh[pousr]_|github_pat_|xox[baprs]-)/;
 
 export interface SessionTitleInput {
   sessionId: string;
@@ -95,6 +98,7 @@ function scanSinglePass(value: string): string {
   let cleanedLen = 0;
   let pendingSpace = false;
   let inToken = false;
+  let lastTokenStart = 0;
   let i = 0;
 
   while (i < len && i < RAW_SCAN_CEILING && cleanedLen < CLEANED_BUFFER_LIMIT) {
@@ -118,6 +122,7 @@ function scanSinglePass(value: string): string {
             cleanedLen += 1;
             pendingSpace = false;
           }
+          if (!inToken) lastTokenStart = cleaned.length;
           cleaned += value.slice(i, i + 2);
           cleanedLen += 2;
           inToken = true;
@@ -137,6 +142,7 @@ function scanSinglePass(value: string): string {
       cleanedLen += 1;
       pendingSpace = false;
     }
+    if (!inToken) lastTokenStart = cleaned.length;
     cleaned += value[i];
     cleanedLen += 1;
     inToken = true;
@@ -144,8 +150,8 @@ function scanSinglePass(value: string): string {
   }
 
   // If the scan ceiling or cleaned buffer limit was hit inside a non-whitespace
-  // token, finish reading that token (bounded to +512 raw units) so a trailing
-  // secret is never sliced mid-token before secret regexes run.
+  // token, finish reading that token (bounded to +8_192 raw units) so large
+  // tokens such as RS256/OIDC JWTs are not sliced mid-token before regex scrubbing.
   if (inToken && i < len) {
     let extraRaw = 0;
     while (i < len && extraRaw < MAX_TOKEN_CONTINUATION) {
@@ -178,6 +184,21 @@ function scanSinglePass(value: string): string {
       cleaned += value[i];
       i += 1;
       extraRaw += 1;
+    }
+
+    // If a token is still cut mid-token after the +8_192 continuation ceiling
+    // and starts with a known secret prefix, redact the truncated token cleanly.
+    if (i < len && !isWhitespaceCode(value.charCodeAt(i))) {
+      const tail = cleaned.slice(lastTokenStart);
+      const prefixMatch = TRUNCATED_SECRET_PREFIX_RE.exec(tail);
+      if (prefixMatch) {
+        cleaned = `${cleaned.slice(0, lastTokenStart + prefixMatch.index)}[REDACTED]`;
+      } else {
+        const beforeToken = cleaned.slice(0, lastTokenStart);
+        if (/\bBearer $/i.test(beforeToken)) {
+          cleaned = beforeToken.replace(/\bBearer $/i, "[REDACTED]");
+        }
+      }
     }
   }
 
@@ -286,7 +307,15 @@ export function readGitBranchFromCwd(cwd?: string): string | undefined {
 
 function extractRepoName(cwd: string | undefined): string | undefined {
   if (typeof cwd !== "string") return undefined;
-  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  const trimmedRaw = cwd.trim();
+  let end = trimmedRaw.length;
+  while (
+    end > 0 &&
+    (trimmedRaw.charCodeAt(end - 1) === 47 || trimmedRaw.charCodeAt(end - 1) === 92)
+  ) {
+    end -= 1;
+  }
+  const trimmed = end === trimmedRaw.length ? trimmedRaw : trimmedRaw.slice(0, end);
   if (!trimmed || trimmed === "." || trimmed === "..") return undefined;
   if (/^[A-Za-z]:$/.test(trimmed)) return undefined;
   const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));

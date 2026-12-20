@@ -169,7 +169,7 @@ var DEFAULT_WORKFLOW_NAME = "Codex CLI";
 var MAX_TITLE_CODE_POINTS = 255;
 var RAW_SCAN_CEILING = 65536;
 var CLEANED_BUFFER_LIMIT = 1024;
-var MAX_TOKEN_CONTINUATION = 512;
+var MAX_TOKEN_CONTINUATION = 8192;
 var MAX_GIT_FILE_BYTES = 4096;
 var MAX_GIT_PARENT_DEPTH = 32;
 var SHORT_ID_LENGTH = 8;
@@ -182,8 +182,9 @@ var SECRET_PATTERNS = [
   /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
+  /\beyJ[A-Za-z0-9_-]{8,}\.(?:[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]*)/g
 ];
+var TRUNCATED_SECRET_PREFIX_RE = /\b(?:eyJ|sk-|(?:nli|nlsa|nloa|nlor|nldc|nlpk|nlac|nlw)_|(?:AKIA|ASIA)|gh[pousr]_|github_pat_|xox[baprs]-)/;
 function isWhitespaceCode(code) {
   return code === 32 || code >= 9 && code <= 13 || code === 160 || code === 5760 || code >= 8192 && code <= 8202 || code === 8232 || code === 8233 || code === 8239 || code === 8287 || code === 12288;
 }
@@ -202,6 +203,7 @@ function scanSinglePass(value) {
   let cleanedLen = 0;
   let pendingSpace = false;
   let inToken = false;
+  let lastTokenStart = 0;
   let i = 0;
   while (i < len && i < RAW_SCAN_CEILING && cleanedLen < CLEANED_BUFFER_LIMIT) {
     const code = value.charCodeAt(i);
@@ -224,6 +226,7 @@ function scanSinglePass(value) {
             cleanedLen += 1;
             pendingSpace = false;
           }
+          if (!inToken) lastTokenStart = cleaned.length;
           cleaned += value.slice(i, i + 2);
           cleanedLen += 2;
           inToken = true;
@@ -243,6 +246,7 @@ function scanSinglePass(value) {
       cleanedLen += 1;
       pendingSpace = false;
     }
+    if (!inToken) lastTokenStart = cleaned.length;
     cleaned += value[i];
     cleanedLen += 1;
     inToken = true;
@@ -280,6 +284,18 @@ function scanSinglePass(value) {
       cleaned += value[i];
       i += 1;
       extraRaw += 1;
+    }
+    if (i < len && !isWhitespaceCode(value.charCodeAt(i))) {
+      const tail = cleaned.slice(lastTokenStart);
+      const prefixMatch = TRUNCATED_SECRET_PREFIX_RE.exec(tail);
+      if (prefixMatch) {
+        cleaned = `${cleaned.slice(0, lastTokenStart + prefixMatch.index)}[REDACTED]`;
+      } else {
+        const beforeToken = cleaned.slice(0, lastTokenStart);
+        if (/\bBearer $/i.test(beforeToken)) {
+          cleaned = beforeToken.replace(/\bBearer $/i, "[REDACTED]");
+        }
+      }
     }
   }
   return cleaned;
@@ -366,7 +382,12 @@ function readGitBranchFromCwd(cwd) {
 }
 function extractRepoName(cwd) {
   if (typeof cwd !== "string") return void 0;
-  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  const trimmedRaw = cwd.trim();
+  let end = trimmedRaw.length;
+  while (end > 0 && (trimmedRaw.charCodeAt(end - 1) === 47 || trimmedRaw.charCodeAt(end - 1) === 92)) {
+    end -= 1;
+  }
+  const trimmed = end === trimmedRaw.length ? trimmedRaw : trimmedRaw.slice(0, end);
   if (!trimmed || trimmed === "." || trimmed === "..") return void 0;
   if (/^[A-Za-z]:$/.test(trimmed)) return void 0;
   const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));

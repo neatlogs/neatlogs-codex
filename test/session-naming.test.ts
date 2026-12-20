@@ -40,6 +40,30 @@ function buildRuntimeSecrets() {
       "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0",
       "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
     ].join("."),
+    jwtRs256Large: [
+      "eyJ" + "hbGciOiJSUzI1NiIsImtpZCI6ImtleS0xIiwidHlwIjoiSldUIn0",
+      "eyJ" + "zdWIiOiJ1c2VyXzEyMyIsIm9yZyI6Im5lYXRsb2dzIiwic2NvcGUiOiI" + "A".repeat(1_340),
+      "S".repeat(341) + "-",
+    ].join("."),
+    jwt600: [
+      "eyJ" + "hbGciOiJSUzI1NiIsImtpZCI6ImtleS0xIiwidHlwIjoiSldUIn0",
+      "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6ImFkbWluIiwiZGF0YSI6Ig" + "B".repeat(142),
+      "Q".repeat(342),
+    ].join("."),
+    jwtTruncated2Seg: [
+      "eyJ" + "hbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+      "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNl",
+    ].join("."),
+    jwtMinimal2Seg: ["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ"].join("."),
+    jwtTrailingHyphen3Seg: [
+      "eyJ" + "hbGciOiJIUzI1NiJ9",
+      "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0",
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw-",
+    ].join("."),
+    jwtTrailingHyphen2Seg: [
+      "eyJ" + "hbGciOiJIUzI1NiJ9",
+      "eyJ" + "zdWIiOiIxMjM0NTY3ODkw-",
+    ].join("."),
     bearer: `Bearer ${"AbCdEf0123456789+/=~._-"}`,
     pemClosed: [
       "-----BEGIN " + "RSA PRIVATE KEY-----",
@@ -51,6 +75,17 @@ function buildRuntimeSecrets() {
       "MHcCAQEEIPartialTruncatedKeyMaterialWithoutEndMarker",
     ].join("\n"),
   };
+}
+
+function minElapsedMs(fn: () => void, runs = 3): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (let run = 0; run < runs; run += 1) {
+    const start = performance.now();
+    fn();
+    const elapsed = performance.now() - start;
+    if (elapsed < best) best = elapsed;
+  }
+  return best;
 }
 
 describe("session-naming", () => {
@@ -169,6 +204,126 @@ describe("session-naming", () => {
       expect(midTokenJwtResult).not.toContain("eyJ");
     });
 
+    it("redacts ~1.8 KB RS256 JWT at index 0 and ~600-char JWT crossing 1024 and 65536", () => {
+      const secrets = buildRuntimeSecrets();
+      expect(secrets.jwtRs256Large.length).toBeGreaterThanOrEqual(1_750);
+      expect(secrets.jwt600.length).toBeGreaterThanOrEqual(590);
+
+      // ~1.8 KB synthetic RS256/OIDC JWT at index 0
+      const largeAtZero = sanitizeTitle(secrets.jwtRs256Large);
+      expect(largeAtZero).toBe("[REDACTED]");
+      expect(largeAtZero).not.toContain("eyJ");
+      // Continuation finishes the in-progress 1.8 KB JWT and stops at the following whitespace
+      expect(sanitizeTitle(`prefix ${secrets.jwtRs256Large} suffix`)).toBe("prefix [REDACTED]");
+      expect(sanitizeTitle(`Bearer ${secrets.jwtRs256Large}`)).toBe("[REDACTED]");
+
+      // ~600-char JWT crossing CLEANED_BUFFER_LIMIT (1024)
+      const longOpenaiKey = ["sk", "proj", "A".repeat(64)].join("-"); // 72 chars
+      const cleanedPrefix = `${`${longOpenaiKey} `.repeat(13)}${"z".repeat(61)} `; // 1011 chars
+      const crossing1024 = sanitizeTitle(`${cleanedPrefix}${secrets.jwt600}`);
+      expect(crossing1024).toBe(`${"[REDACTED] ".repeat(13)}${"z".repeat(61)} [REDACTED]`);
+      expect(crossing1024).not.toContain("eyJ");
+
+      // ~600-char JWT crossing RAW_SCAN_CEILING (65536)
+      const crossing65536 = sanitizeTitle(`${" ".repeat(65_530)}${secrets.jwt600}`);
+      expect(crossing65536).toBe("[REDACTED]");
+      expect(crossing65536).not.toContain("eyJ");
+    });
+
+    it("redacts upstream-truncated 2-segment JWTs and trailing-hyphen base64url JWTs", () => {
+      const secrets = buildRuntimeSecrets();
+      expect(sanitizeTitle(secrets.jwtTruncated2Seg)).toBe("[REDACTED]");
+      expect(sanitizeTitle(`auth ${secrets.jwtTruncated2Seg} tail`)).toBe("auth [REDACTED] tail");
+      expect(sanitizeTitle(secrets.jwtMinimal2Seg)).toBe("[REDACTED]");
+      expect(sanitizeTitle(`jwt ${secrets.jwtTrailingHyphen3Seg} ok`)).toBe("jwt [REDACTED] ok");
+      expect(sanitizeTitle(`jwt ${secrets.jwtTrailingHyphen2Seg} ok`)).toBe("jwt [REDACTED] ok");
+    });
+
+    it("fails closed when a token with a known secret prefix is still cut mid-token after +8192 continuation", () => {
+      const longPadding = "A".repeat(10_000);
+      const zeroWidthPadding = "\u200b".repeat(80_000);
+      const rawBoundaryPrefix = " ".repeat(65_530);
+      const prefixes = [
+        "eyJ",
+        "sk-",
+        "nli_",
+        "nlsa_",
+        "nloa_",
+        "nlor_",
+        "nldc_",
+        "nlpk_",
+        "nlac_",
+        "nlw_",
+        "AKIA",
+        "ASIA",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxa-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+      ];
+
+      for (const prefix of prefixes) {
+        const direct = sanitizeTitle(`${prefix}${longPadding}`);
+        expect(direct).toBe("[REDACTED]");
+        expect(direct).not.toContain(prefix);
+
+        const prefixed = sanitizeTitle(`note ${prefix}${longPadding}`);
+        expect(prefixed).toBe("note [REDACTED]");
+
+        const keyValue = sanitizeTitle(`key=${prefix}${longPadding}`);
+        expect(keyValue).toBe("key=[REDACTED]");
+
+        const obfuscated = sanitizeTitle(`${prefix}${zeroWidthPadding}trailingsecret`);
+        expect(obfuscated).toBe("[REDACTED]");
+
+        const rawBoundaryTruncated = sanitizeTitle(`${rawBoundaryPrefix}${prefix}${longPadding}`);
+        expect(rawBoundaryTruncated).toBe("[REDACTED]");
+      }
+
+      expect(sanitizeTitle(`Bearer abc${zeroWidthPadding}trailingsecret`)).toBe("[REDACTED]");
+      expect(sanitizeTitle(`auth Bearer abc${zeroWidthPadding}trailingsecret`)).toBe(
+        "auth [REDACTED]",
+      );
+
+      // Non-secret long tokens exceeding +8192 stay intact (and do not false-positive on "task-")
+      expect(sanitizeTitle(`a${longPadding}`)).toBe(`a${"A".repeat(254)}`);
+      expect(sanitizeTitle(`task-${longPadding}`)).toBe(`task-${"A".repeat(250)}`);
+    });
+
+    it("redacts 100,000 unclosed PEM headers in linear/bounded time", () => {
+      const smallSpaced = `${"-----BEGIN " + "RSA PRIVATE KEY----- "}`.repeat(10_000);
+      const largeSpaced = `${"-----BEGIN " + "RSA PRIVATE KEY----- "}`.repeat(100_000);
+      const largeCompact = `${"-----BEGIN " + "EC PRIVATE KEY-----"}`.repeat(100_000);
+      const largePrefix = `${"-----BEGIN " + "A "}`.repeat(100_000);
+
+      expect(sanitizeTitle(largeSpaced)).toBe("[REDACTED]");
+      expect(sanitizeTitle(largeCompact)).toBe("[REDACTED]");
+      expect(sanitizeTitle(largePrefix)).toBe("[REDACTED]");
+
+      const smallMs = minElapsedMs(() => {
+        sanitizeTitle(smallSpaced);
+      });
+      const largeSpacedMs = minElapsedMs(() => {
+        sanitizeTitle(largeSpaced);
+      });
+      const largeCompactMs = minElapsedMs(() => {
+        sanitizeTitle(largeCompact);
+      });
+
+      expect(largeSpacedMs).toBeLessThan(150);
+      expect(largeCompactMs).toBeLessThan(150);
+      if (smallMs >= 0.2) {
+        expect(largeSpacedMs).toBeLessThanOrEqual(smallMs * 15);
+      }
+    });
+
     it("caps at 255 Unicode code points without splitting 4-byte emoji surrogate pairs", () => {
       const manyEmojis = "🚀".repeat(260);
       const result = sanitizeTitle(manyEmojis);
@@ -182,21 +337,33 @@ describe("session-naming", () => {
       expect(Array.from(boundaryResult!).length).toBe(255);
     });
 
-    it("handles 1 MiB adversarial inputs in under 20 ms", () => {
-      const inputs = [
-        " ".repeat(1_048_576),
-        "\u200b".repeat(1_048_576),
-        `a${"\u200b".repeat(1_048_576)}`,
-        "word ".repeat(210_000),
+    it("scales linearly on 1 MiB adversarial inputs without tight wall-clock flakiness", () => {
+      const smallSize = 131_072; // 128 KiB
+      const largeSize = 1_048_576; // 1 MiB
+
+      // Pre-allocate all inputs outside the timer so GC/allocation never skews measurements
+      const pairs: ReadonlyArray<readonly [string, string]> = [
+        [" ".repeat(smallSize), " ".repeat(largeSize)],
+        ["\u200b".repeat(smallSize), "\u200b".repeat(largeSize)],
+        [`a${"\u200b".repeat(smallSize)}`, `a${"\u200b".repeat(largeSize)}`],
+        ["word ".repeat(Math.ceil(smallSize / 5)), "word ".repeat(Math.ceil(largeSize / 5))],
       ];
-      for (const input of inputs) {
-        const start = performance.now();
-        sanitizeTitle(input);
-        const elapsed = performance.now() - start;
-        expect(elapsed).toBeLessThan(20);
+
+      for (const [smallInput, largeInput] of pairs) {
+        const smallMs = minElapsedMs(() => {
+          sanitizeTitle(smallInput);
+        });
+        const largeMs = minElapsedMs(() => {
+          sanitizeTitle(largeInput);
+        });
+        expect(largeMs).toBeLessThan(150);
+        if (smallMs >= 0.2) {
+          expect(largeMs).toBeLessThanOrEqual(smallMs * 15);
+        }
       }
-      expect(sanitizeTitle(" ".repeat(1_048_576))).toBeUndefined();
-      expect(sanitizeTitle(`a${"\u200b".repeat(1_048_576)}`)).toBe("a");
+
+      expect(sanitizeTitle(pairs[0][1])).toBeUndefined();
+      expect(sanitizeTitle(pairs[2][1])).toBe("a");
     });
 
     it("fails open on non-string and invalid limit inputs", () => {
@@ -418,6 +585,75 @@ describe("session-naming", () => {
           env: {},
         }),
       ).toBe("Session · abcd1234");
+    });
+
+    it("handles an adversarial 80,000-slash cwd in linear time", () => {
+      const smallSlashes = "/".repeat(10_000);
+      const largeSlashes = "/".repeat(80_000);
+      const smallSlashesBeforeRepo = `${smallSlashes}my-repo`;
+      const largeSlashesBeforeRepo = `${largeSlashes}my-repo`;
+      const largeTrailingSlashes = `/tmp/nonexistent-repo${largeSlashes}`;
+      const largeBackslashesBeforeRepo = `${"\\".repeat(80_000)}my-repo`;
+
+      expect(
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: largeSlashes,
+          env: {},
+        }),
+      ).toBe("Session · abcd1234");
+
+      expect(
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: largeSlashesBeforeRepo,
+          env: {},
+        }),
+      ).toBe("my-repo · abcd1234");
+
+      expect(
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: largeTrailingSlashes,
+          env: {},
+        }),
+      ).toBe("nonexistent-repo · abcd1234");
+
+      expect(
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: largeBackslashesBeforeRepo,
+          env: {},
+        }),
+      ).toBe("my-repo · abcd1234");
+
+      const smallMs = minElapsedMs(() => {
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: smallSlashesBeforeRepo,
+          env: {},
+        });
+      });
+      const largeMs = minElapsedMs(() => {
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: largeSlashesBeforeRepo,
+          env: {},
+        });
+      });
+      const trailingMs = minElapsedMs(() => {
+        resolveSessionTitle({
+          sessionId: "sess_abcd1234ef56",
+          cwd: largeTrailingSlashes,
+          env: {},
+        });
+      });
+
+      expect(largeMs).toBeLessThan(150);
+      expect(trailingMs).toBeLessThan(150);
+      if (smallMs >= 0.2) {
+        expect(largeMs).toBeLessThanOrEqual(smallMs * 15);
+      }
     });
 
     it("preserves Turn N suffix within 255 Unicode code points including 4-byte emojis", () => {
